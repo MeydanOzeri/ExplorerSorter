@@ -102,15 +102,15 @@
 	"devDependencies": {
 		"@stryker-mutator/core": "9.6.1",
 		"@stryker-mutator/vitest-runner": "9.6.1",
-		"@vitest/coverage-v8": "4.1.9",
+		"@vitest/coverage-v8": "4.1.10",
 		"@eslint/js": "10.0.1",
-		"@types/node": "26.0.0",
+		"@types/node": "26.1.1",
 		"@types/vscode": "1.125.0",
-		"eslint": "10.5.0",
-		"prettier": "3.8.4",
+		"eslint": "10.7.0",
+		"prettier": "3.9.5",
 		"tsup": "8.5.1",
-		"typescript": "6.0.3",
-		"typescript-eslint": "8.62.0",
-		"vitest": "4.1.9"
+		"typescript": "7.0.2",
+		"typescript-eslint": "8.64.0",
+		"vitest": "4.1.10"
 	}
 }
