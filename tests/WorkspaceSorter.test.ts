@@ -1,627 +1,441 @@
-import type { Uri, WorkspaceFolder } from 'vscode';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { createSorter, directory, fsSpies, reset, settings, toUri, workspaceFs, writes } from './sorterFixture.ts';
 
-const toUri = (fsPath: string) => ({ fsPath, path: fsPath }) as unknown as Uri;
-const toWorkspaceFolder = (fsPath: string) => ({ uri: toUri(fsPath) }) as unknown as WorkspaceFolder;
+beforeEach(reset);
 
-const workspaceState = vi.hoisted(() => ({
-	directories: new Map<string, Array<[string, number]>>(),
-	orderFiles: new Map<string, string>(),
-	ignoredDirectories: ['.git'],
-	extraIgnoredDirectories: [] as string[]
-}));
+it('GivenCachedEntry_WhenisSelfTriggeredMtimeChange_ThenMatchesOnlyTheWrittenTime', async () => {
+	// Arrange
+	const { sorter, WorkspaceSorter } = await createSorter();
+	directory('', ['alpha.ts', 'beta.ts']);
+	vi.spyOn(Date, 'now').mockReturnValue(10_000);
+	await sorter.sort();
+	const file = toUri('C:/repo/alpha.ts');
+	fsSpies.statSync.mockReturnValueOnce({ mtime: new Date(8900) }).mockReturnValueOnce(undefined);
 
-const fsSpies = vi.hoisted(() => ({
-	existsSync: vi.fn(() => true),
-	statSync: vi.fn(() => ({ mtime: new Date(0) })),
-	utimesSync: vi.fn()
-}));
+	// Act
+	const results = [file, file, file, toUri('C:/repo/new.ts')].map(WorkspaceSorter.isSelfTriggeredMtimeChange);
 
-const configurationSpies = vi.hoisted(() => ({
-	get: vi.fn((key: string, defaultValue: string[] = []) => {
-		if (key === 'ignoredDirectories') {
-			return workspaceState.ignoredDirectories ?? defaultValue;
-		}
-		if (key === 'extraIgnoredDirectories') {
-			return workspaceState.extraIgnoredDirectories ?? defaultValue;
-		}
-		return defaultValue;
-	})
-}));
-
-const vscodeMock = vi.hoisted(() => {
-	const normalize = (value: string) => value.replaceAll('\\', '/').replace(/\/+/g, '/');
-	const toUri = (fsPath: string) => ({
-		fsPath: normalize(fsPath),
-		path: normalize(fsPath),
-		toString: () => normalize(fsPath)
-	});
-	const joinPath = (base: { fsPath: string }, ...segments: string[]) => toUri([base.fsPath, ...segments].join('/'));
-
-	return {
-		FileType: {
-			File: 1,
-			Directory: 2
-		},
-		Uri: {
-			file: vi.fn((fsPath: string) => toUri(fsPath)),
-			joinPath: vi.fn(joinPath)
-		},
-		workspace: {
-			fs: {
-				readDirectory: vi.fn(async (uri: { fsPath: string }) => workspaceState.directories.get(normalize(uri.fsPath)) ?? []),
-				readFile: vi.fn(async (uri: { fsPath: string }) => new TextEncoder().encode(workspaceState.orderFiles.get(normalize(uri.fsPath)) ?? ''))
-			},
-			getConfiguration: vi.fn((section?: string) => ({
-				get: vi.fn((key: string, defaultValue: string[] = []) => {
-					if (section !== 'explorerSorter') {
-						return ['__invalid__'];
-					}
-					return configurationSpies.get(key, defaultValue);
-				})
-			}))
-		}
-	};
+	// Assert
+	expect(results).toEqual([true, false, false, false]);
+	expect(fsSpies.statSync).toHaveBeenCalledTimes(3);
+	expect(fsSpies.statSync).toHaveBeenCalledWith(file.fsPath, { throwIfNoEntry: false });
 });
 
-vi.mock('fs', () => fsSpies);
-vi.mock('vscode', () => vscodeMock);
+it('GivenOutsideOrUncachedPath_WhenenforcePreviousOrderOnMtimeChange_ThenSkipsWrites', async () => {
+	// Arrange
+	const { WorkspaceSorter, root } = await createSorter();
 
-describe('WorkspaceSorter', () => {
-	beforeEach(() => {
+	// Act
+	for (const uri of [root.uri, toUri('C:/repo/missing.ts'), toUri('C:/repo-copy/file.ts')]) {
+		WorkspaceSorter.enforcePreviousOrderOnMtimeChange(root, uri);
+	}
+
+	// Assert
+	expect(writes()).toEqual([]);
+});
+
+it('GivenNestedFile_WhenenforcePreviousOrderOnMtimeChange_ThenReusesOriginalTimestamps', async () => {
+	// Arrange
+	const { sorter, WorkspaceSorter, root } = await createSorter();
+	directory('', ['src/']);
+	directory('src', ['alpha.ts', 'beta.ts']);
+	await sorter.sort();
+	const [parent, file] = fsSpies.utimesSync.mock.calls;
+	fsSpies.utimesSync.mockClear();
+
+	// Act
+	WorkspaceSorter.enforcePreviousOrderOnMtimeChange(root, toUri('C:/repo/src/alpha.ts'));
+
+	// Assert
+	expect(writes()).toEqual(['src/alpha.ts', 'src']);
+	expect(fsSpies.utimesSync.mock.calls).toEqual([file, parent]);
+});
+
+it('GivenWindowsCaseChange_WhenenforcePreviousOrderOnMtimeChange_ThenUsesWorkspaceCasing', async () => {
+	// Arrange
+	const { sorter, WorkspaceSorter, root } = await createSorter(true);
+	directory('', ['src/']);
+	directory('src', ['alpha.ts']);
+	await sorter.sort();
+	fsSpies.utimesSync.mockClear();
+
+	// Act
+	WorkspaceSorter.enforcePreviousOrderOnMtimeChange(root, toUri('c:\\REPO\\src\\alpha.ts'));
+
+	// Assert
+	expect(fsSpies.utimesSync.mock.calls.map(([path]) => path)).toEqual(['C:\\repo\\src\\alpha.ts', 'C:\\repo\\src']);
+});
+
+it('GivenDeletedFile_WhenenforcePreviousOrderOnMtimeChange_ThenRestoresParentAndRetriesRecreatedFile', async () => {
+	// Arrange
+	const { sorter, WorkspaceSorter, root } = await createSorter();
+	directory('', ['src/']);
+	directory('src', ['gone.ts']);
+	await sorter.sort();
+	fsSpies.utimesSync.mockClear().mockImplementationOnce(() => {
+		throw Object.assign(new Error(), { code: 'ENOENT' });
+	});
+
+	// Act
+	WorkspaceSorter.enforcePreviousOrderOnMtimeChange(root, toUri('C:/repo/src/gone.ts'));
+	const restored = writes();
+	fsSpies.utimesSync.mockClear();
+	await sorter.sort();
+
+	// Assert
+	expect(restored).toEqual(['src/gone.ts', 'src']);
+	expect(writes()).toEqual(['src/gone.ts']);
+});
+
+it('GivenMixedRules_Whensort_ThenSpacesTimestampsAndOrdersDotFiles', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	vi.spyOn(Date, 'now').mockReturnValueOnce(10_000).mockReturnValueOnce(20_000);
+	directory('', ['src/', 'notes.md', '.env.md', 'zeta.ts', 'alpha.ts'], 'src\n**/*.md\n');
+	directory('src', ['omega.ts', 'nested.ts']);
+
+	// Act
+	await sorter.sort();
+
+	// Assert
+	expect(writes()).toEqual(['src', '.env.md', 'notes.md', '.order', 'alpha.ts', 'zeta.ts', 'src/nested.ts', 'src/omega.ts']);
+	expect(fsSpies.utimesSync.mock.calls.map(([, , time]) => time.getTime())).toEqual([10000, 7800, 6700, 5600, 4500, 3400, 18900, 17800]);
+	expect(fsSpies.utimesSync.mock.calls.every(([, access, modified]) => access === modified)).toBe(true);
+});
+
+it('GivenIgnoredFolders_Whensort_ThenSkipsTheirContents', async () => {
+	// Arrange
+	settings.extraIgnoredDirectories = ['cache'];
+	const { sorter } = await createSorter();
+	directory('', ['.git/', 'cache/', 'src/']);
+	directory('src', ['main.ts']);
+
+	// Act
+	await sorter.sort();
+
+	// Assert
+	expect(workspaceFs.readDirectory.mock.calls.map(([uri]) => uri.fsPath)).toEqual(['C:/repo', 'C:/repo/src']);
+	expect(writes()).toEqual(['.git', 'cache', 'src', 'src/main.ts']);
+});
+
+it('GivenUnchangedOrder_Whensort_ThenAvoidsRepeatedWrites', async () => {
+	// Arrange
+	const { sorter, WorkspaceSorter, root } = await createSorter();
+	directory('', ['alpha.ts', 'beta.ts']);
+	await sorter.sort();
+	fsSpies.utimesSync.mockClear();
+
+	// Act
+	await new WorkspaceSorter(root).sort();
+
+	// Assert
+	expect(writes()).toEqual([]);
+});
+
+it('GivenRemovedLastEntry_Whensort_ThenRecalculatesRemainingEntriesWithoutInheritedRootRules', async () => {
+	// Arrange
+	const getOrderRules = vi.fn().mockResolvedValue([]);
+	vi.doMock('../src/OrderRulesParser.ts', () => ({ default: { getOrderRules } }));
+	const { sorter, root } = await createSorter();
+	directory('', ['alpha.ts', 'beta.ts']);
+	await sorter.sort();
+	fsSpies.utimesSync.mockClear();
+
+	// Act
+	directory('', ['alpha.ts']);
+	await sorter.sort();
+
+	// Assert
+	expect(getOrderRules.mock.calls).toEqual([
+		[[], root.uri, ['alpha.ts', 'beta.ts']],
+		[[], root.uri, ['alpha.ts']]
+	]);
+	expect(writes()).toEqual(['alpha.ts']);
+});
+
+it('GivenRelativeRules_Whensort_ThenMatchesExactAndGlobPathsOnBothPlatforms', async () => {
+	// Arrange
+	directory('', ['src/', 'root.ts'], 'src/beta.ts\nsrc/*eta.md');
+	directory('src', ['alpha.ts', 'beta.ts', 'zeta.md']);
+	const results = [];
+
+	// Act
+	for (const windows of [false, true]) {
+		const { sorter } = await createSorter(windows);
+		await sorter.sort();
+		results.push(writes());
 		vi.resetModules();
-		vi.doUnmock('../src/OrderRulesParser.ts');
-		vi.clearAllMocks();
-		workspaceState.directories.clear();
-		workspaceState.orderFiles.clear();
-		workspaceState.ignoredDirectories = ['.git'];
-		workspaceState.extraIgnoredDirectories = [];
-		vi.restoreAllMocks();
-		configurationSpies.get.mockClear();
-	});
+		fsSpies.utimesSync.mockClear();
+	}
 
-	it('sorts exact and glob matches before lexical remainder', async () => {
-		// Arrange
-		vi.spyOn(Date, 'now').mockReturnValueOnce(10_000).mockReturnValueOnce(20_000);
-		workspaceState.directories.set('C:/repo', [
-			['.order', 1],
+	// Assert
+	const expected = ['src', '.order', 'root.ts', 'src/beta.ts', 'src/zeta.md', 'src/alpha.ts'];
+	expect(results).toEqual([expected, expected]);
+});
+
+it('GivenRootFolderGlob_Whensort_ThenPrioritizesMatchingFoldersAtEveryDepth', async () => {
+	// Arrange
+	const { sorter } = await createSorter(true);
+	directory('', ['Alpha/', 'Folder/', 'src/'], '**/Folder');
+	directory('src', ['Alpha/', 'Folder/', 'sub/']);
+	directory('src/sub', ['Alpha/', 'Folder/', 'widgets/']);
+	directory('src/sub/widgets', ['Alpha/', 'Folder/']);
+
+	// Act
+	await sorter.sort();
+	const initial = writes();
+	fsSpies.utimesSync.mockClear();
+	directory('', ['Alpha/', 'Folder/', 'src/'], '**/Alpha');
+	await sorter.sort();
+	const updated = writes();
+
+	// Assert
+	for (const prefix of ['', 'src/', 'src/sub/', 'src/sub/widgets/']) {
+		expect(initial).toContain(`${prefix}Folder`);
+		expect(initial.indexOf(`${prefix}Folder`)).toBeLessThan(initial.indexOf(`${prefix}Alpha`));
+		expect(updated).toContain(`${prefix}Alpha`);
+		expect(updated.indexOf(`${prefix}Alpha`)).toBeLessThan(updated.indexOf(`${prefix}Folder`));
+	}
+});
+
+it('GivenNestedGlobs_Whensort_ThenAppliesLocalRulesBeforeInheritedRulesOnlyInTheirSubtree', async () => {
+	// Arrange
+	const { sorter } = await createSorter(true);
+	const files = ['alpha.ts', 'zeta.test.ts', 'notes.md'];
+	directory('', ['src/'], 'src/**/*.test.ts');
+	directory('src', ['feature/', 'sibling/']);
+	directory('src/feature', ['widgets/'], '**/*.md');
+	directory('src/feature/widgets', files);
+	directory('src/sibling', files);
+
+	// Act
+	await sorter.sort();
+	const initial = writes();
+	fsSpies.utimesSync.mockClear();
+	directory('src/feature', ['widgets/'], 'src/feature/**/a*.ts');
+	await sorter.sort();
+
+	// Assert
+	expect(initial.filter((path) => path.startsWith('src/feature/widgets/'))).toEqual([
+		'src/feature/widgets/notes.md',
+		'src/feature/widgets/zeta.test.ts',
+		'src/feature/widgets/alpha.ts'
+	]);
+	expect(initial.filter((path) => path.startsWith('src/sibling/'))).toEqual(['src/sibling/zeta.test.ts', 'src/sibling/alpha.ts', 'src/sibling/notes.md']);
+	expect(writes()).toEqual(['src/feature/widgets/alpha.ts', 'src/feature/widgets/zeta.test.ts', 'src/feature/widgets/notes.md']);
+});
+
+it('GivenDifferentRuleTypes_Whensort_ThenRespectsLiteralAndGlobSemantics', async () => {
+	// Arrange
+	const rules = [
+		{ line: '**/beta.ts', lineType: 'exact' },
+		{ line: 'src/beta[1].ts', lineType: 'glob' },
+		{ line: 'src/z.ts', lineType: 'glob' }
+	];
+	vi.doMock('../src/OrderRulesParser.ts', () => ({ default: { getOrderRules: async () => rules } }));
+	const { sorter } = await createSorter(true);
+	directory('', ['src/']);
+	directory('src', ['beta.ts', 'beta[1].ts', 'alpha.ts', 'z.ts']);
+
+	// Act
+	await sorter.sort();
+
+	// Assert
+	expect(writes()).toEqual(['src', 'src/z.ts', 'src/alpha.ts', 'src/beta.ts', 'src/beta[1].ts']);
+});
+
+it('GivenLocalAndUnmatchedRules_Whensort_ThenOrdersChildAndLeavesRemainderLexical', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	directory('', ['src/', 'beta.ts', 'alpha.ts'], 'missing.ts');
+	directory('src', ['visible.ts', '.hidden.ts'], 'src/.hidden.ts');
+
+	// Act
+	await sorter.sort();
+
+	// Assert
+	expect(writes()).toEqual(['src', '.order', 'alpha.ts', 'beta.ts', 'src/.hidden.ts', 'src/.order', 'src/visible.ts']);
+});
+
+it('GivenChangedFileRules_Whensort_ThenPreservesDirectoryTimestamps', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	const entries = ['folder/', 'alpha.ts', 'beta.ts'];
+	directory('', entries);
+	await sorter.sort();
+	fsSpies.utimesSync.mockClear();
+
+	// Act
+	directory('', entries, 'beta.ts');
+	await sorter.sort();
+
+	// Assert
+	expect(writes()).toEqual(['beta.ts', '.order', 'alpha.ts']);
+});
+
+it('GivenIdenticalSiblings_Whensort_ThenCachesFilesAndFoldersSeparatelyPerParent', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	directory('', ['first/', 'second/']);
+
+	for (const child of ['first', 'second']) {
+		directory(child, ['a/', 'b/', 'alpha.ts', 'beta.ts']);
+	}
+
+	// Act
+	await sorter.sort();
+
+	// Assert
+	expect(writes()).toEqual(['first', 'second', 'first/a', 'first/b', 'first/alpha.ts', 'first/beta.ts', 'second/a', 'second/b', 'second/alpha.ts', 'second/beta.ts']);
+});
+
+it('GivenFileBecomesDirectory_Whensort_ThenWritesNewDirectoryTimestamp', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	directory('', ['alpha']);
+	await sorter.sort();
+	fsSpies.utimesSync.mockClear();
+
+	// Act
+	directory('', ['alpha/']);
+	await sorter.sort();
+
+	// Assert
+	expect(writes()).toEqual(['alpha']);
+});
+
+it('GivenSameLengthReordering_Whensort_ThenDetectsChangesWithSharedPrefixOrSuffix', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	directory('', ['src/']);
+	directory('src', ['alpha.ts', 'beta.ts', 'gamma.ts']);
+	await sorter.sort();
+	const changes = [];
+
+	// Act
+	for (const rules of ['src/beta.ts', 'src/beta.ts\nsrc/gamma.ts', 'src/gamma.ts']) {
+		fsSpies.utimesSync.mockClear();
+		directory('', ['src/'], rules);
+		await sorter.sort();
+		changes.push(writes());
+	}
+
+	// Assert
+	expect(changes).toEqual([
+		['.order', 'src/beta.ts', 'src/alpha.ts', 'src/gamma.ts'],
+		['src/beta.ts', 'src/gamma.ts', 'src/alpha.ts'],
+		['src/gamma.ts', 'src/alpha.ts', 'src/beta.ts']
+	]);
+});
+
+it('GivenEmptyAndSingleEntryFolders_Whensort_ThenAvoidsSortingAndRuleReads', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	const sorted = vi.spyOn(Array.prototype, 'toSorted');
+
+	// Act
+	await sorter.sort();
+	directory('', ['single.ts']);
+	await sorter.sort();
+
+	// Assert
+	expect(workspaceFs.readDirectory).toHaveBeenCalledTimes(2);
+	expect(workspaceFs.readFile).not.toHaveBeenCalled();
+	expect(sorted).not.toHaveBeenCalled();
+	expect(writes()).toEqual(['single.ts']);
+});
+
+it('GivenDeletedDirectory_Whensort_ThenAppliesRootGlobInLaterSubtrees', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	directory('', ['gone/', 'src/'], '**/Folder');
+	workspaceFs.readDirectory
+		.mockResolvedValueOnce([
+			['gone', 2],
 			['src', 2],
-			['notes.md', 1],
-			['.env.md', 1],
-			['zeta.ts', 1],
-			['alpha.ts', 1]
-		]);
-		workspaceState.directories.set('C:/repo/src', [
-			['nested.ts', 1],
-			['omega.ts', 1]
-		]);
-		workspaceState.orderFiles.set('C:/repo/.order', 'src\n**/*.md\n');
-		workspaceState.orderFiles.set('C:/repo/src/.order', 'src/nested.ts');
+			['.order', 1]
+		])
+		.mockRejectedValueOnce({ code: 'FileNotFound' });
+	directory('src', ['sub/', 'main.ts']);
+	directory('src/sub', ['widgets/']);
+	directory('src/sub/widgets', ['Alpha/', 'Folder/']);
 
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
+	// Act
+	await sorter.sort();
 
-		// Act
-		await sorter.sort();
+	// Assert
+	expect(writes()).toEqual(['gone', 'src', '.order', 'src/sub', 'src/main.ts', 'src/sub/widgets', 'src/sub/widgets/Folder', 'src/sub/widgets/Alpha']);
+});
 
-		// Assert
-		const touchedPaths = fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath);
-		expect(vscodeMock.workspace.getConfiguration).toHaveBeenCalledTimes(2);
-		expect(vscodeMock.workspace.getConfiguration).toHaveBeenNthCalledWith(1, 'explorerSorter');
-		expect(vscodeMock.workspace.getConfiguration).toHaveBeenNthCalledWith(2, 'explorerSorter');
-		expect(configurationSpies.get).toHaveBeenCalledTimes(2);
-		expect(configurationSpies.get).toHaveBeenNthCalledWith(1, 'ignoredDirectories', []);
-		expect(configurationSpies.get).toHaveBeenNthCalledWith(2, 'extraIgnoredDirectories', []);
-		expect(touchedPaths).toEqual([
-			'C:/repo/src',
-			'C:/repo/.env.md',
-			'C:/repo/notes.md',
-			'C:/repo/.order',
-			'C:/repo/alpha.ts',
-			'C:/repo/zeta.ts',
-			'C:/repo/src/nested.ts',
-			'C:/repo/src/omega.ts'
-		]);
-		expect(fsSpies.utimesSync.mock.calls[0]?.[1]).toEqual(new Date(10_000));
-		expect(fsSpies.utimesSync.mock.calls[1]?.[1]).toEqual(new Date(7_800));
-		expect(fsSpies.utimesSync.mock.calls[2]?.[1]).toEqual(new Date(6_700));
-		expect(fsSpies.utimesSync.mock.calls[3]?.[1]).toEqual(new Date(5_600));
-		expect(fsSpies.utimesSync.mock.calls[4]?.[1]).toEqual(new Date(4_500));
-		expect(fsSpies.utimesSync.mock.calls[5]?.[1]).toEqual(new Date(3_400));
-		expect(fsSpies.utimesSync.mock.calls[6]?.[1]).toEqual(new Date(18_900));
-		expect(fsSpies.utimesSync.mock.calls[7]?.[1]).toEqual(new Date(17_800));
+it('GivenMissingOrderFile_Whensort_ThenRetainsInheritedRules', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	directory('', ['src/'], 'src/beta.ts');
+	directory('src', ['alpha.ts', 'beta.ts'], 'src/alpha.ts');
+	workspaceFs.readFile.mockResolvedValueOnce(new TextEncoder().encode('src/beta.ts')).mockRejectedValueOnce({ code: 'FileNotADirectory' });
+
+	// Act
+	await sorter.sort();
+
+	// Assert
+	expect(writes()).toEqual(['src', '.order', 'src/beta.ts', 'src/.order', 'src/alpha.ts']);
+});
+
+it('GivenMissingTimestampTarget_Whensort_ThenContinuesAndRetriesReturningEntry', async () => {
+	// Arrange
+	const { sorter, WorkspaceSorter } = await createSorter();
+	directory('', ['a.ts', 'b.ts']);
+	fsSpies.utimesSync.mockImplementationOnce(() => {
+		throw Object.assign(new Error(), { code: 'ENOTDIR' });
 	});
 
-	it('skips ignored directories during recursion', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [
-			['.git', 2],
-			['cache', 2],
-			['src', 2]
-		]);
-		workspaceState.directories.set('C:/repo/src', [['main.ts', 1]]);
-		workspaceState.directories.set('C:/repo/.git', [['config', 1]]);
-		workspaceState.directories.set('C:/repo/cache', [['artifact.ts', 1]]);
-		workspaceState.extraIgnoredDirectories = ['cache'];
+	// Act
+	await sorter.sort();
+	const cached = WorkspaceSorter.isSelfTriggeredMtimeChange(toUri('C:/repo/a.ts'));
+	await sorter.sort();
 
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
+	// Assert
+	expect(cached).toBe(false);
+	expect(fsSpies.statSync).not.toHaveBeenCalled();
+	expect(writes()).toEqual(['a.ts', 'b.ts', 'a.ts', 'b.ts']);
+});
 
-		// Act
-		await sorter.sort();
+it('GivenSymbolicLinks_Whensort_ThenSkipsLinkTargets', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	workspaceFs.readDirectory.mockResolvedValueOnce([
+		['link', 64 | 2],
+		['broken', 64],
+		['linked.ts', 64 | 1],
+		['real.ts', 1]
+	]);
 
-		// Assert
-		expect(vscodeMock.workspace.fs.readDirectory).toHaveBeenCalledWith(expect.objectContaining({ fsPath: 'C:/repo' }));
-		expect(vscodeMock.workspace.fs.readDirectory).toHaveBeenCalledWith(expect.objectContaining({ fsPath: 'C:/repo/src' }));
-		expect(vscodeMock.workspace.fs.readDirectory).not.toHaveBeenCalledWith(expect.objectContaining({ fsPath: 'C:/repo/.git' }));
-		expect(vscodeMock.workspace.fs.readDirectory).not.toHaveBeenCalledWith(expect.objectContaining({ fsPath: 'C:/repo/cache' }));
+	// Act
+	await sorter.sort();
+
+	// Assert
+	expect(writes()).toEqual(['real.ts']);
+	expect(workspaceFs.readDirectory).toHaveBeenCalledOnce();
+});
+
+it('GivenPermissionErrors_Whensort_ThenReportsReadAndWriteFailures', async () => {
+	// Arrange
+	const { sorter } = await createSorter();
+	directory('', ['locked.ts'], 'locked.ts');
+	const denied = Object.assign(new Error('Access denied'), { code: 'EACCES' });
+	workspaceFs.readDirectory.mockRejectedValueOnce(denied).mockRejectedValueOnce(null);
+	workspaceFs.readFile.mockRejectedValueOnce(denied);
+	fsSpies.utimesSync.mockImplementationOnce(() => {
+		throw denied;
 	});
 
-	it('reuses cached order and restores saved file mtimes', async () => {
-		// Arrange
-		vi.spyOn(Date, 'now').mockReturnValueOnce(10_000).mockReturnValueOnce(20_000).mockReturnValueOnce(30_000);
-		workspaceState.directories.set('C:/repo', [
-			['alpha.ts', 1],
-			['beta.ts', 1]
-		]);
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-		const firstRunCalls = fsSpies.utimesSync.mock.calls.length;
-		await sorter.sort();
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.length).toBe(firstRunCalls);
-
-		fsSpies.utimesSync.mockClear();
-		workspaceState.orderFiles.set('C:/repo/.order', 'beta.ts');
-		workspaceState.directories.set('C:/repo', [
-			['.order', 1],
-			['alpha.ts', 1],
-			['beta.ts', 1]
-		]);
-		await sorter.sort();
-		fsSpies.utimesSync.mockClear();
-		WorkspaceSorter.enforcePreviousOrderOnMtimeChange(toWorkspaceFolder('C:/repo'), toUri('C:/repo/alpha.ts'));
-
-		// Assert
-		expect(fsSpies.utimesSync).toHaveBeenCalledTimes(1);
-		expect(fsSpies.utimesSync).toHaveBeenLastCalledWith('C:/repo/alpha.ts', expect.any(Date), expect.any(Date));
-	});
-
-	it('detects self-triggered mtime changes when cached mtime matches disk mtime', async () => {
-		workspaceState.directories.set('C:/repo', [
-			['alpha.ts', 1],
-			['beta.ts', 1]
-		]);
-		vi.spyOn(Date, 'now').mockReturnValue(10_000);
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-		await sorter.sort();
-		fsSpies.statSync.mockReturnValueOnce({ mtime: new Date(8_900) });
-		expect(WorkspaceSorter.isSelfTriggeredMtimeChange(toUri('C:/repo/alpha.ts'))).toBe(true);
-		expect(fsSpies.statSync).toHaveBeenCalledWith('C:/repo/alpha.ts');
-	});
-
-	it('ignores self-trigger checks when no cached mtime exists or the file is missing', async () => {
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		expect(WorkspaceSorter.isSelfTriggeredMtimeChange(toUri('C:/repo/uncached.ts'))).toBe(false);
-		expect(fsSpies.existsSync).not.toHaveBeenCalled();
-		expect(fsSpies.statSync).not.toHaveBeenCalled();
-		fsSpies.existsSync.mockReturnValueOnce(false);
-		expect(WorkspaceSorter.isSelfTriggeredMtimeChange(toUri('C:/repo/missing.ts'))).toBe(false);
-		expect(fsSpies.statSync).not.toHaveBeenCalled();
-	});
-
-	it('applies exact rules using workspace-relative paths only', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [
-			['.order', 1],
-			['src', 2],
-			['alpha', 2]
-		]);
-		workspaceState.directories.set('C:/repo/src', [
-			['beta.ts', 1],
-			['alpha.ts', 1]
-		]);
-		workspaceState.directories.set('C:/repo/alpha', [['zzz.ts', 1]]);
-		workspaceState.orderFiles.set('C:/repo/.order', 'src/alpha.ts');
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-
-		// Assert
-		const touchedPaths = fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath);
-		expect(touchedPaths).toContain('C:/repo/src/alpha.ts');
-		expect(touchedPaths.indexOf('C:/repo/src/alpha.ts')).toBeLessThan(touchedPaths.indexOf('C:/repo/src/beta.ts'));
-	});
-
-	it('applies glob rules using workspace-relative paths only', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [
-			['.order', 1],
-			['src', 2],
-			['root.ts', 1]
-		]);
-		workspaceState.directories.set('C:/repo/src', [
-			['alpha.ts', 1],
-			['beta.ts', 1]
-		]);
-		workspaceState.orderFiles.set('C:/repo/.order', '**/beta.ts');
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-
-		// Assert
-		const touchedPaths = fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath);
-		expect(touchedPaths.indexOf('C:/repo/src/beta.ts')).toBeLessThan(touchedPaths.indexOf('C:/repo/src/alpha.ts'));
-		expect(touchedPaths).toContain('C:/repo/root.ts');
-	});
-
-	it('reapplies files when only a trailing entry stays in the same position', async () => {
-		// Arrange
-		const getOrderRules = vi
-			.fn()
-			.mockResolvedValueOnce([])
-			.mockResolvedValueOnce([{ line: 'beta.ts', lineType: 'exact' }]);
-		vi.doMock('../src/OrderRulesParser.ts', () => ({
-			default: {
-				getOrderRules
-			}
-		}));
-		workspaceState.directories.set('C:/repo', [
-			['alpha.ts', 1],
-			['beta.ts', 1],
-			['gamma.ts', 1]
-		]);
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-		fsSpies.utimesSync.mockClear();
-		await sorter.sort();
-
-		// Assert
-		expect(getOrderRules).toHaveBeenNthCalledWith(1, [], expect.objectContaining({ fsPath: 'C:/repo' }), ['alpha.ts', 'beta.ts', 'gamma.ts']);
-		expect(getOrderRules).toHaveBeenNthCalledWith(2, [], expect.objectContaining({ fsPath: 'C:/repo' }), ['alpha.ts', 'beta.ts', 'gamma.ts']);
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual(['C:/repo/beta.ts', 'C:/repo/alpha.ts', 'C:/repo/gamma.ts']);
-	});
-
-	it('does not treat exact-only rules as glob rules', async () => {
-		// Arrange
-		vi.doMock('../src/OrderRulesParser.ts', () => ({
-			default: {
-				getOrderRules: vi.fn(async () => [{ line: '**/beta.ts', lineType: 'exact' }])
-			}
-		}));
-		workspaceState.directories.set('C:/repo', [
-			['beta.ts', 1],
-			['alpha.ts', 1]
-		]);
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual(['C:/repo/alpha.ts', 'C:/repo/beta.ts']);
-	});
-
-	it('does not treat glob-only rules as exact rules', async () => {
-		// Arrange
-		vi.doMock('../src/OrderRulesParser.ts', () => ({
-			default: {
-				getOrderRules: vi.fn(async () => [{ line: 'src/beta[1].ts', lineType: 'glob' }])
-			}
-		}));
-		workspaceState.directories.set('C:/repo', [['src', 2]]);
-		workspaceState.directories.set('C:/repo/src', [
-			['alpha.ts', 1],
-			['beta[1].ts', 1]
-		]);
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual(['C:/repo/src', 'C:/repo/src/alpha.ts', 'C:/repo/src/beta[1].ts']);
-	});
-
-	it('keeps lexical order when no rules match and applies dot globs in child folders', async () => {
-		// Arrange
-		vi.spyOn(Date, 'now').mockReturnValueOnce(30_000).mockReturnValueOnce(40_000);
-		workspaceState.directories.set('C:/repo', [
-			['.order', 1],
-			['src', 2],
-			['beta.ts', 1],
-			['alpha.ts', 1]
-		]);
-		workspaceState.directories.set('C:/repo/src', [
-			['.order', 1],
-			['visible.ts', 1],
-			['.hidden.ts', 1]
-		]);
-		workspaceState.orderFiles.set('C:/repo/.order', 'missing.ts');
-		workspaceState.orderFiles.set('C:/repo/src/.order', 'src/.hidden.ts');
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual([
-			'C:/repo/src',
-			'C:/repo/.order',
-			'C:/repo/alpha.ts',
-			'C:/repo/beta.ts',
-			'C:/repo/src/.hidden.ts',
-			'C:/repo/src/.order',
-			'C:/repo/src/visible.ts'
-		]);
-	});
-
-	it('keeps directory and file caches separate when only file ordering changes', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [
-			['folder', 2],
-			['alpha.ts', 1],
-			['beta.ts', 1]
-		]);
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-		fsSpies.utimesSync.mockClear();
-		workspaceState.directories.set('C:/repo', [
-			['.order', 1],
-			['folder', 2],
-			['alpha.ts', 1],
-			['beta.ts', 1]
-		]);
-		workspaceState.orderFiles.set('C:/repo/.order', 'beta.ts');
-		await sorter.sort();
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual(['C:/repo/beta.ts', 'C:/repo/.order', 'C:/repo/alpha.ts']);
-	});
-
-	it('does not reuse file cache across sibling directories with the same file names', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [
-			['first', 2],
-			['second', 2]
-		]);
-		workspaceState.directories.set('C:/repo/first', [
-			['alpha.ts', 1],
-			['beta.ts', 1]
-		]);
-		workspaceState.directories.set('C:/repo/second', [
-			['alpha.ts', 1],
-			['beta.ts', 1]
-		]);
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual([
-			'C:/repo/first',
-			'C:/repo/second',
-			'C:/repo/first/alpha.ts',
-			'C:/repo/first/beta.ts',
-			'C:/repo/second/alpha.ts',
-			'C:/repo/second/beta.ts'
-		]);
-	});
-
-	it('does not reuse directory cache across sibling directories with the same child directories', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [
-			['first', 2],
-			['second', 2]
-		]);
-		workspaceState.directories.set('C:/repo/first', [
-			['a', 2],
-			['b', 2]
-		]);
-		workspaceState.directories.set('C:/repo/second', [
-			['a', 2],
-			['b', 2]
-		]);
-		workspaceState.directories.set('C:/repo/first/a', []);
-		workspaceState.directories.set('C:/repo/first/b', []);
-		workspaceState.directories.set('C:/repo/second/a', []);
-		workspaceState.directories.set('C:/repo/second/b', []);
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual([
-			'C:/repo/first',
-			'C:/repo/second',
-			'C:/repo/first/a',
-			'C:/repo/first/b',
-			'C:/repo/second/a',
-			'C:/repo/second/b'
-		]);
-	});
-
-	it('does not reuse file cache when an entry becomes a directory', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [['alpha', 1]]);
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-		fsSpies.utimesSync.mockClear();
-		workspaceState.directories.set('C:/repo', [['alpha', 2]]);
-		workspaceState.directories.set('C:/repo/alpha', []);
-		await sorter.sort();
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual(['C:/repo/alpha']);
-	});
-
-	it('reapplies files when same-length order changes', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [['src', 2]]);
-		workspaceState.directories.set('C:/repo/src', [
-			['alpha.ts', 1],
-			['beta.ts', 1]
-		]);
-		workspaceState.orderFiles.set('C:/repo/.order', 'missing');
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-		fsSpies.utimesSync.mockClear();
-		workspaceState.orderFiles.set('C:/repo/.order', 'src/beta.ts');
-		workspaceState.directories.set('C:/repo', [
-			['.order', 1],
-			['src', 2]
-		]);
-		await sorter.sort();
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual(['C:/repo/.order', 'C:/repo/src/beta.ts', 'C:/repo/src/alpha.ts']);
-	});
-
-	it('reapplies files when same-length order changes after a shared prefix', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [['src', 2]]);
-		workspaceState.directories.set('C:/repo/src', [
-			['alpha.ts', 1],
-			['beta.ts', 1],
-			['gamma.ts', 1]
-		]);
-		workspaceState.orderFiles.set('C:/repo/.order', 'missing');
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-		fsSpies.utimesSync.mockClear();
-		workspaceState.orderFiles.set('C:/repo/.order', 'src/gamma.ts');
-		workspaceState.directories.set('C:/repo', [
-			['.order', 1],
-			['src', 2]
-		]);
-		await sorter.sort();
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual(['C:/repo/.order', 'C:/repo/src/gamma.ts', 'C:/repo/src/alpha.ts', 'C:/repo/src/beta.ts']);
-	});
-
-	it('does not touch missing order files for single-entry directories', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [['single.ts', 1]]);
-		const toSortedSpy = vi.spyOn(Array.prototype, 'toSorted');
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-
-		// Assert
-		expect(vscodeMock.workspace.fs.readFile).not.toHaveBeenCalled();
-		expect(toSortedSpy).not.toHaveBeenCalled();
-		expect(fsSpies.utimesSync).toHaveBeenCalledTimes(1);
-	});
-
-	it('ignores saved file mtimes when no cached timestamp exists', async () => {
-		// Arrange
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-
-		// Act
-		WorkspaceSorter.enforcePreviousOrderOnMtimeChange(toWorkspaceFolder('C:/repo'), toUri('C:/repo/missing.ts'));
-
-		// Assert
-		expect(fsSpies.utimesSync).not.toHaveBeenCalled();
-	});
-
-	it('stops recursive mtime enforcement at the workspace root', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [['src', 2]]);
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-		fsSpies.utimesSync.mockClear();
-		vscodeMock.Uri.file.mockClear();
-		WorkspaceSorter.enforcePreviousOrderOnMtimeChange(toWorkspaceFolder('C:/repo'), toUri('C:/repo'));
-
-		// Assert
-		expect(fsSpies.utimesSync).not.toHaveBeenCalled();
-		expect(vscodeMock.Uri.file).not.toHaveBeenCalled();
-	});
-
-	it('recursively restores cached mtimes up to the workspace root', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', [['src', 2]]);
-		workspaceState.directories.set('C:/repo/src', [
-			['alpha.ts', 1],
-			['beta.ts', 1]
-		]);
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-		fsSpies.utimesSync.mockClear();
-		vscodeMock.Uri.file.mockClear();
-		WorkspaceSorter.enforcePreviousOrderOnMtimeChange(toWorkspaceFolder('C:/repo'), toUri('C:/repo/src/alpha.ts'));
-
-		// Assert
-		expect(fsSpies.utimesSync.mock.calls.map(([filePath]) => filePath)).toEqual(['C:/repo/src']);
-		expect(vscodeMock.Uri.file.mock.calls.map(([filePath]) => filePath)).toEqual(['C:/repo/src', 'C:/repo']);
-	});
-
-	it('does nothing for empty directories without rules', async () => {
-		// Arrange
-		workspaceState.directories.set('C:/repo', []);
-
-		const { default: WorkspaceSorter } = await import('../src/WorkspaceSorter.ts');
-		const sorter = new WorkspaceSorter(toWorkspaceFolder('C:/repo'));
-
-		// Act
-		await sorter.sort();
-
-		// Assert
-		expect(vscodeMock.workspace.fs.readDirectory).toHaveBeenCalledWith(expect.objectContaining({ fsPath: 'C:/repo' }));
-		expect(fsSpies.utimesSync).not.toHaveBeenCalled();
-	});
+	// Act
+	const results = [];
+
+	for (let index = 0; index < 4; index++) {
+		results.push(await sorter.sort().catch((error) => error));
+	}
+
+	// Assert
+	expect(results).toEqual([denied, null, denied, denied]);
 });

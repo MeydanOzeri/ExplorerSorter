@@ -2,44 +2,84 @@ import type { OrderRule } from './types/OrderRule.ts';
 
 import { minimatch } from 'minimatch';
 import { FileType, type WorkspaceFolder, Uri, workspace } from 'vscode';
-import { existsSync, utimesSync, statSync } from 'fs';
+import { utimesSync, statSync } from 'fs';
 import OrderRulesParser from './OrderRulesParser.ts';
+import { getIgnoredDirectories, getWorkspaceSegments } from './workspacePaths.ts';
 
-const MTIME_STEP = 1100; // Use >1s steps for reliable directory mtime ordering on coarse filesystems
-
+/** Apply workspace-relative rules using the Explorer's modified-time ordering. */
 class WorkspaceSorter {
+	static readonly #mtimeStep = 1100; // Space entries more than a second apart on coarse filesystems.
+	static readonly #missingCodes = new Set<string | undefined>(['ENOENT', 'ENOTDIR', 'FileNotFound', 'FileNotADirectory']);
 	static #cachedMtime = new Map<string, Date>();
 	static #orderedEntries = { directories: new Map<string, string[]>(), files: new Map<string, string[]>() };
 
 	#workspaceFolder: WorkspaceFolder;
-	#ignoredDirectories = new Set([
-		...workspace.getConfiguration('explorerSorter').get<string[]>('ignoredDirectories', []),
-		...workspace.getConfiguration('explorerSorter').get<string[]>('extraIgnoredDirectories', [])
-	]);
+	#ignoredDirectories: Set<string>;
 
+	static #ignoreMissingEntry = (error: unknown) => {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		if (!WorkspaceSorter.#missingCodes.has(code)) {
+			throw error;
+		}
+	};
+
+	static #setMtime = (filePath: string, mtime: Date) => {
+		try {
+			utimesSync(filePath, mtime, mtime);
+			WorkspaceSorter.#cachedMtime.set(filePath, mtime);
+		} catch (error) {
+			WorkspaceSorter.#ignoreMissingEntry(error);
+			WorkspaceSorter.#cachedMtime.delete(filePath);
+		}
+	};
+
+	/**
+	 * Check whether a watcher event still matches our last timestamp.
+	 * @param uri Changed file or folder.
+	 * @returns True when the current timestamp matches the cached value.
+	 */
 	static isSelfTriggeredMtimeChange = (uri: Uri) => {
 		const cachedMtime = WorkspaceSorter.#cachedMtime.get(uri.fsPath);
-		if (!cachedMtime || !existsSync(uri.fsPath)) {
+		if (!cachedMtime) {
 			return false;
 		}
-		return statSync(uri.fsPath).mtime.getTime() === cachedMtime.getTime();
+
+		return statSync(uri.fsPath, { throwIfNoEntry: false })?.mtime.getTime() === cachedMtime.getTime();
 	};
 
+	/**
+	 * Restore the changed entry and its parents without leaving the workspace.
+	 * @param workspaceFolder Workspace owning the watcher.
+	 * @param changedPath Path from the filesystem event.
+	 */
 	static enforcePreviousOrderOnMtimeChange = (workspaceFolder: WorkspaceFolder, changedPath: Uri) => {
-		const cachedMtime = WorkspaceSorter.#cachedMtime.get(changedPath.fsPath);
-		if (cachedMtime && existsSync(changedPath.fsPath)) {
-			utimesSync(changedPath.fsPath, cachedMtime, cachedMtime);
+		const segments = getWorkspaceSegments(workspaceFolder, changedPath);
+
+		while (segments?.length) {
+			const filePath = Uri.joinPath(workspaceFolder.uri, ...segments).fsPath;
+			const cachedMtime = WorkspaceSorter.#cachedMtime.get(filePath);
+
+			if (cachedMtime) {
+				WorkspaceSorter.#setMtime(filePath, cachedMtime);
+			}
+
+			segments.pop();
 		}
-		if (changedPath.fsPath === workspaceFolder.uri.fsPath) {
-			return;
-		}
-		const parentPath = changedPath.fsPath.slice(0, Math.max(changedPath.fsPath.lastIndexOf('/'), changedPath.fsPath.lastIndexOf('\\')));
-		WorkspaceSorter.enforcePreviousOrderOnMtimeChange(workspaceFolder, Uri.file(parentPath));
 	};
 
-	constructor(workspaceFolder: WorkspaceFolder) {
-		this.#workspaceFolder = workspaceFolder;
-	}
+	#getDirectoryEntries = async (currentDirectory: Uri) => {
+		const directoryEntries: { directories: string[]; files: string[] } = { directories: [], files: [] };
+
+		for (const directoryEntry of await workspace.fs.readDirectory(currentDirectory)) {
+			if (directoryEntry[1] === FileType.Directory) {
+				directoryEntries.directories.push(directoryEntry[0]);
+			} else if (directoryEntry[1] === FileType.File) {
+				directoryEntries.files.push(directoryEntry[0]);
+			}
+		}
+
+		return directoryEntries;
+	};
 
 	#isExactEntryMatch = (currentDirectory: Uri, entry: string, orderLine: string) => {
 		const currentEntryPath = Uri.joinPath(currentDirectory, entry).fsPath;
@@ -57,66 +97,80 @@ class WorkspaceSorter {
 		if (entries.length <= 1) {
 			return entries;
 		}
+
 		const entriesWithAppliedRules = new Set<string>();
 		const lexicographicallyOrderedEntries = entries.toSorted((entryA, entryB) => entryA.localeCompare(entryB));
+
 		for (const orderRule of orderRules) {
 			for (const entry of lexicographicallyOrderedEntries) {
 				const isExactEntryMatch = orderRule.lineType === 'exact' && this.#isExactEntryMatch(currentDirectory, entry, orderRule.line);
 				const isGlobEntryMatch = orderRule.lineType === 'glob' && this.#isGlobEntryMatch(currentDirectory, entry, orderRule.line);
+
 				if (isExactEntryMatch || isGlobEntryMatch) {
 					entriesWithAppliedRules.add(entry);
 				}
 			}
 		}
+
 		return [...entriesWithAppliedRules, ...lexicographicallyOrderedEntries.filter((entry) => !entriesWithAppliedRules.has(entry))];
 	};
 
-	#areSameOrder = (orderA: string[], orderB: string[]) => orderA.length === orderB.length && orderA.every((entry, index) => entry === orderB[index]);
+	#areSameOrder = (previous: string[], current: string[]) =>
+		previous.length === current.length && current.every((filePath, index) => filePath === previous[index] && WorkspaceSorter.#cachedMtime.has(filePath));
 
-	#applyOrderRules = (entriesType: 'directories' | 'files', currentDirectory: Uri, orderedEntries: string[], baseTime: number) => {
-		const previousOrderedEntries = WorkspaceSorter.#orderedEntries[entriesType].get(currentDirectory.fsPath);
-		if (previousOrderedEntries && this.#areSameOrder(previousOrderedEntries, orderedEntries)) {
+	#applyOrderRules = (entriesType: 'directories' | 'files', currentDirectory: Uri, { orderedEntries, baseTime }: { orderedEntries: string[]; baseTime: number }) => {
+		const cache = WorkspaceSorter.#orderedEntries[entriesType];
+		const previous = cache.get(currentDirectory.fsPath);
+		const paths = orderedEntries.map((entry) => Uri.joinPath(currentDirectory, entry).fsPath);
+
+		if (previous && this.#areSameOrder(previous, paths)) {
 			return;
 		}
-		for (let index = 0; index < orderedEntries.length; index++) {
-			const filePath = Uri.joinPath(currentDirectory, orderedEntries[index]).fsPath;
-			const mtime = new Date(baseTime - index * MTIME_STEP);
-			utimesSync(filePath, mtime, mtime);
-			WorkspaceSorter.#cachedMtime.set(filePath, mtime);
-		}
-		WorkspaceSorter.#orderedEntries[entriesType].set(currentDirectory.fsPath, orderedEntries);
+
+		paths.forEach((filePath, index) => {
+			WorkspaceSorter.#setMtime(filePath, new Date(baseTime - index * WorkspaceSorter.#mtimeStep));
+		});
+		cache.set(currentDirectory.fsPath, paths);
 	};
 
 	#sortDirectory = (currentDirectory: Uri, directoryEntries: { directories: string[]; files: string[] }, orderRules: OrderRule[]) => {
 		const orderedDirectories = this.#getOrderedEntries(currentDirectory, directoryEntries.directories, orderRules);
 		const directoriesBaseTime = Date.now();
-		this.#applyOrderRules('directories', currentDirectory, orderedDirectories, directoriesBaseTime);
-
+		this.#applyOrderRules('directories', currentDirectory, { orderedEntries: orderedDirectories, baseTime: directoriesBaseTime });
 		const orderedFiles = this.#getOrderedEntries(currentDirectory, directoryEntries.files, orderRules);
-		const filesBaseTime = directoriesBaseTime - (directoryEntries.directories.length + 1) * MTIME_STEP;
-		this.#applyOrderRules('files', currentDirectory, orderedFiles, filesBaseTime);
+		const filesBaseTime = directoriesBaseTime - (directoryEntries.directories.length + 1) * WorkspaceSorter.#mtimeStep;
+		this.#applyOrderRules('files', currentDirectory, { orderedEntries: orderedFiles, baseTime: filesBaseTime });
 	};
 
-	#getDirectoryEntries = async (currentDirectory: Uri) => {
-		const directoryEntries: { directories: string[]; files: string[] } = { directories: [], files: [] };
-		for (const directoryEntry of await workspace.fs.readDirectory(currentDirectory)) {
-			if (directoryEntry[1] === FileType.Directory) {
-				directoryEntries.directories.push(directoryEntry[0]);
-			} else {
-				directoryEntries.files.push(directoryEntry[0]);
-			}
-		}
-		return directoryEntries;
-	};
-
+	/**
+	 * Order the current directory and its non-ignored descendants.
+	 * @param currentDirectory Directory to scan, starting at the workspace root.
+	 * @param parentOrderRules Inherited rules, applied after local rules.
+	 */
 	sort = async (currentDirectory: Uri = this.#workspaceFolder.uri, parentOrderRules: OrderRule[] = []) => {
-		const { directories, files } = await this.#getDirectoryEntries(currentDirectory);
-		const orderRules = await OrderRulesParser.getOrderRules(parentOrderRules, currentDirectory, files);
+		const { directories, files } = await this.#getDirectoryEntries(currentDirectory).catch((error) => {
+			WorkspaceSorter.#ignoreMissingEntry(error);
+			return { directories: [], files: [] };
+		});
+		const orderRules = await OrderRulesParser.getOrderRules(parentOrderRules, currentDirectory, files).catch((error) => {
+			WorkspaceSorter.#ignoreMissingEntry(error);
+			return parentOrderRules;
+		});
 		this.#sortDirectory(currentDirectory, { directories, files }, orderRules);
+
 		for (const directoryEntry of directories.filter((directoryEntry) => !this.#ignoredDirectories.has(directoryEntry))) {
 			await this.sort(Uri.joinPath(currentDirectory, directoryEntry), orderRules);
 		}
 	};
+
+	/**
+	 * Start a sort with the current workspace settings.
+	 * @param workspaceFolder Root for rule matching and directory exclusions.
+	 */
+	constructor(workspaceFolder: WorkspaceFolder) {
+		this.#workspaceFolder = workspaceFolder;
+		this.#ignoredDirectories = getIgnoredDirectories(workspaceFolder);
+	}
 }
 
 export default WorkspaceSorter;

@@ -1,14 +1,12 @@
 .vscode/**
 .vscode-test/**
+.stryker-tmp/**
 .github/**
 src/**
 tests/**
 coverage/**
 reports/**
 node_modules/**
-!node_modules/minimatch/**
-!node_modules/brace-expansion/**
-!node_modules/balanced-match/**
 *.vsix
 *.log
 tsconfig.json
