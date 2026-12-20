@@ -46,7 +46,12 @@
 		"tsup",
 		"Unmock",
 		"venv",
-		"vitest"
+		"vitest",
+		"Whenactivate",
+		"Whenenforce",
+		"Whenget",
+		"Whenis",
+		"Whensort"
 	],
 	"ignorePaths": [".git", "node_modules", "coverage", "reports", "out"]
 }

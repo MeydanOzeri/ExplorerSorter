@@ -38,7 +38,7 @@ jobs:
       - name: Run ESLint
         run: npm run lint
       - name: Install EditorConfig Checker
-        uses: editorconfig-checker/action-editorconfig-checker@1a8ea00bde2ec25afe074a2cdc15b1fd7fb60a39
+        uses: editorconfig-checker/action-editorconfig-checker@51f63319f592f97930c73d9c46184d20bd206393 # v3.0.0
       - name: Run EditorConfig Checker
         run: editorconfig-checker
       - name: Run LsLint
