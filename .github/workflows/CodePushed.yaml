@@ -32,7 +32,12 @@ jobs:
         with:
           repository-name: ${{ github.event.repository.name }}
       - name: Run Semantic Release
-        run: npx -p semantic-release -p @semantic-release/changelog -p @semantic-release/commit-analyzer -p @semantic-release/exec -p @semantic-release/git -p @semantic-release/github -p @semantic-release/release-notes-generator -p @semantic-release/npm -p @vscode/vsce -p conventional-changelog-conventionalcommits semantic-release
+        # The Node 24 release stack uses changelog writer 8, which requires the v9 preset.
+        run: >-
+          npx -p semantic-release@25.0.9 -p @semantic-release/changelog -p @semantic-release/commit-analyzer@13.0.1
+          -p @semantic-release/exec -p @semantic-release/git -p @semantic-release/github
+          -p @semantic-release/release-notes-generator@14.1.1 -p @semantic-release/npm
+          -p @vscode/vsce -p conventional-changelog-conventionalcommits@9.3.1 semantic-release
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           VSCE_PAT: ${{ secrets.VSCE_PAT }}

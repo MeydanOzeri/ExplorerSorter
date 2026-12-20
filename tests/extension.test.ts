@@ -1,14 +1,7 @@
 import type { ExtensionContext, Uri as TestUri, WorkspaceFolder as TestWorkspaceFolder, ConfigurationChangeEvent as TestConfigurationEvent } from 'vscode';
+import type { TestWatcherRegistration } from './TestWatcherRegistration.ts';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-type TestWatcherRegistration = {
-	baseFolder: TestWorkspaceFolder;
-	pattern: string;
-	changeListener: ((uri: TestUri) => void) | undefined;
-	createListener: ((uri: TestUri) => void) | undefined;
-	deleteListener: ((uri: TestUri) => void) | undefined;
-};
 
 const workspaceState = vi.hoisted(() => ({
 	workspaceFolders: undefined as TestWorkspaceFolder[] | undefined,
