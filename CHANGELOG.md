@@ -1,3 +1,9 @@
+## [1.0.10](https://github.com/MeydanOzeri/ExplorerSorter/compare/v1.0.9...v1.0.10) (2026-12-20)
+
+### Bug Fixes
+
+* keep nested Explorer ordering stable when files disappear ([#43](https://github.com/MeydanOzeri/ExplorerSorter/issues/43)) ([e4a034e](https://github.com/MeydanOzeri/ExplorerSorter/commit/e4a034e2a0fccabce7ae9406cdfd169969371646))
+
 ## [1.0.9](https://github.com/MeydanOzeri/ExplorerSorter/compare/v1.0.8...v1.0.9) (2026-04-13)
 
 ### Bug Fixes
