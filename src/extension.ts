@@ -1,12 +1,8 @@
+import type { SortState } from './types/SortState.ts';
+
 import { type ExtensionContext, type WorkspaceFolder, Uri, type OutputChannel, workspace, window, Disposable, ExtensionMode, RelativePattern } from 'vscode';
 import WorkspaceSorter from './WorkspaceSorter.ts';
 import { getIgnoredDirectories, getWorkspaceSegments } from './workspacePaths.ts';
-
-type SortState = {
-	running: Set<string>;
-	queued: Set<string>;
-	output: OutputChannel;
-};
 
 const getWatchedPath = (folder: WorkspaceFolder, uri: Uri) => {
 	const segments = getWorkspaceSegments(folder, uri);
