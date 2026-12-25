@@ -98,6 +98,22 @@ Instead it:
 
 VS Code then displays the built-in Explorer using that computed order.
 
+### Modification times and builds
+
+ExplorerSorter leaves already ordered entries alone at startup. After an edit, it advances the
+edited file's modification time and, where needed, the times of siblings that must appear above
+it. Files below it keep their times. This keeps edits visible to Git and incremental builds,
+although changes to earlier siblings can trigger extra rebuilds.
+
+The sorter uses millisecond spacing and waits when the next timestamp would be more than
+128 ms ahead of the clock. Large groups and filesystems with coarse timestamps can take longer
+to settle. Symbolic links, files with multiple hard links, and entries already more than 128 ms
+ahead of the clock keep their timestamps, so their positions can differ from `.order`.
+
+Windows can miss folder-only timestamp changes in the Explorer. When a sort updates folder
+timestamps, ExplorerSorter runs VS Code's **Refresh Explorer** command once. This can reveal
+the Explorer sidebar if it was hidden.
+
 ## How Ordering Works
 
 - Rules are evaluated per directory

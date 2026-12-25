@@ -1,17 +1,15 @@
 import type { OrderRule } from './types/OrderRule.ts';
 
 import { minimatch } from 'minimatch';
-import { FileType, type WorkspaceFolder, Uri, workspace } from 'vscode';
-import { utimesSync, statSync } from 'fs';
+import { commands, FileType, type WorkspaceFolder, Uri, workspace } from 'vscode';
 import OrderRulesParser from './OrderRulesParser.ts';
+import TimestampOrder from './TimestampOrder.ts';
 import { getIgnoredDirectories, getWorkspaceSegments } from './workspacePaths.ts';
 
 /** Apply workspace-relative rules using the Explorer's modified-time ordering. */
 class WorkspaceSorter {
-	static readonly #mtimeStep = 1100; // Space entries more than a second apart on coarse filesystems.
 	static readonly #missingCodes = new Set<string | undefined>(['ENOENT', 'ENOTDIR', 'FileNotFound', 'FileNotADirectory']);
-	static #cachedMtime = new Map<string, Date>();
-	static #orderedEntries = { directories: new Map<string, string[]>(), files: new Map<string, string[]>() };
+	static #orderedEntries = { directories: new Map<string, TimestampOrder>(), files: new Map<string, TimestampOrder>() };
 
 	#workspaceFolder: WorkspaceFolder;
 	#ignoredDirectories: Set<string>;
@@ -23,32 +21,15 @@ class WorkspaceSorter {
 		}
 	};
 
-	static #setMtime = (filePath: string, mtime: Date) => {
-		try {
-			utimesSync(filePath, mtime, mtime);
-			WorkspaceSorter.#cachedMtime.set(filePath, mtime);
-		} catch (error) {
-			WorkspaceSorter.#ignoreMissingEntry(error);
-			WorkspaceSorter.#cachedMtime.delete(filePath);
-		}
-	};
-
 	/**
 	 * Check whether a watcher event still matches our last timestamp.
 	 * @param uri Changed file or folder.
 	 * @returns True when the current timestamp matches the cached value.
 	 */
-	static isSelfTriggeredMtimeChange = (uri: Uri) => {
-		const cachedMtime = WorkspaceSorter.#cachedMtime.get(uri.fsPath);
-		if (!cachedMtime) {
-			return false;
-		}
-
-		return statSync(uri.fsPath, { throwIfNoEntry: false })?.mtime.getTime() === cachedMtime.getTime();
-	};
+	static isSelfTriggeredMtimeChange = (uri: Uri) => TimestampOrder.isCurrent(uri.fsPath);
 
 	/**
-	 * Restore the changed entry and its parents without leaving the workspace.
+	 * Repair sibling order for the changed entry and each affected ancestor.
 	 * @param workspaceFolder Workspace owning the watcher.
 	 * @param changedPath Path from the filesystem event.
 	 */
@@ -57,12 +38,7 @@ class WorkspaceSorter {
 
 		while (segments?.length) {
 			const filePath = Uri.joinPath(workspaceFolder.uri, ...segments).fsPath;
-			const cachedMtime = WorkspaceSorter.#cachedMtime.get(filePath);
-
-			if (cachedMtime) {
-				WorkspaceSorter.#setMtime(filePath, cachedMtime);
-			}
-
+			TimestampOrder.repair(filePath);
 			segments.pop();
 		}
 	};
@@ -115,39 +91,23 @@ class WorkspaceSorter {
 		return [...entriesWithAppliedRules, ...lexicographicallyOrderedEntries.filter((entry) => !entriesWithAppliedRules.has(entry))];
 	};
 
-	#areSameOrder = (previous: string[], current: string[]) =>
-		previous.length === current.length && current.every((filePath, index) => filePath === previous[index] && WorkspaceSorter.#cachedMtime.has(filePath));
-
-	#applyOrderRules = (entriesType: 'directories' | 'files', currentDirectory: Uri, { orderedEntries, baseTime }: { orderedEntries: string[]; baseTime: number }) => {
+	#applyOrderRules = (entriesType: 'directories' | 'files', currentDirectory: Uri, orderedEntries: string[]) => {
 		const cache = WorkspaceSorter.#orderedEntries[entriesType];
-		const previous = cache.get(currentDirectory.fsPath);
 		const paths = orderedEntries.map((entry) => Uri.joinPath(currentDirectory, entry).fsPath);
-
-		if (previous && this.#areSameOrder(previous, paths)) {
-			return;
-		}
-
-		paths.forEach((filePath, index) => {
-			WorkspaceSorter.#setMtime(filePath, new Date(baseTime - index * WorkspaceSorter.#mtimeStep));
-		});
-		cache.set(currentDirectory.fsPath, paths);
+		const order = cache.get(currentDirectory.fsPath) ?? new TimestampOrder(paths);
+		cache.set(currentDirectory.fsPath, order);
+		return order.apply(paths);
 	};
 
-	#sortDirectory = (currentDirectory: Uri, directoryEntries: { directories: string[]; files: string[] }, orderRules: OrderRule[]) => {
+	#sortDirectory = async (currentDirectory: Uri, directoryEntries: { directories: string[]; files: string[] }, orderRules: OrderRule[]) => {
 		const orderedDirectories = this.#getOrderedEntries(currentDirectory, directoryEntries.directories, orderRules);
-		const directoriesBaseTime = Date.now();
-		this.#applyOrderRules('directories', currentDirectory, { orderedEntries: orderedDirectories, baseTime: directoriesBaseTime });
+		const foldersChanged = await this.#applyOrderRules('directories', currentDirectory, orderedDirectories);
 		const orderedFiles = this.#getOrderedEntries(currentDirectory, directoryEntries.files, orderRules);
-		const filesBaseTime = directoriesBaseTime - (directoryEntries.directories.length + 1) * WorkspaceSorter.#mtimeStep;
-		this.#applyOrderRules('files', currentDirectory, { orderedEntries: orderedFiles, baseTime: filesBaseTime });
+		await this.#applyOrderRules('files', currentDirectory, orderedFiles);
+		return foldersChanged;
 	};
 
-	/**
-	 * Order the current directory and its non-ignored descendants.
-	 * @param currentDirectory Directory to scan, starting at the workspace root.
-	 * @param parentOrderRules Inherited rules, applied after local rules.
-	 */
-	sort = async (currentDirectory: Uri = this.#workspaceFolder.uri, parentOrderRules: OrderRule[] = []) => {
+	#sortTree = async (currentDirectory: Uri, parentOrderRules: OrderRule[]): Promise<boolean> => {
 		const { directories, files } = await this.#getDirectoryEntries(currentDirectory).catch((error) => {
 			WorkspaceSorter.#ignoreMissingEntry(error);
 			return { directories: [], files: [] };
@@ -156,10 +116,24 @@ class WorkspaceSorter {
 			WorkspaceSorter.#ignoreMissingEntry(error);
 			return parentOrderRules;
 		});
-		this.#sortDirectory(currentDirectory, { directories, files }, orderRules);
+		let foldersChanged = await this.#sortDirectory(currentDirectory, { directories, files }, orderRules);
 
 		for (const directoryEntry of directories.filter((directoryEntry) => !this.#ignoredDirectories.has(directoryEntry))) {
-			await this.sort(Uri.joinPath(currentDirectory, directoryEntry), orderRules);
+			if (await this.#sortTree(Uri.joinPath(currentDirectory, directoryEntry), orderRules)) {
+				foldersChanged = true;
+			}
+		}
+
+		return foldersChanged;
+	};
+
+	/**
+	 * Order the workspace and refresh Explorer once if folder timestamps changed.
+	 * VS Code can miss folder-only timestamp events on Windows.
+	 */
+	sort = async () => {
+		if (await this.#sortTree(this.#workspaceFolder.uri, [])) {
+			await commands.executeCommand('workbench.files.action.refreshFilesExplorer');
 		}
 	};
 

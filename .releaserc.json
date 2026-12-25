@@ -33,7 +33,7 @@
 			{
 				"assets": [
 					{
-						"path": "explorer-sorter-${nextRelease.version}.vsix",
+						"path": "explorer-sorter-*.vsix",
 						"label": "ExplorerSorter VSIX"
 					}
 				]
