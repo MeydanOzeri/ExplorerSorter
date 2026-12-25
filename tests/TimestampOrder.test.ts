@@ -208,7 +208,7 @@ it('GivenRoundedFilesystem_WhenApply_ThenUsesRepresentableTimesAndWaitsForTheClo
 	expect(getTimes('a')).toEqual([20000]);
 });
 
-it('GivenUnrepresentableTimes_WhenApply_ThenStopsAfterTheCoarseRetry', async () => {
+it('GivenIgnoredTimestampWrites_WhenApply_ThenStopsAfterTheCoarseRetry', async () => {
 	// Arrange
 	const { default: TimestampOrder } = await import('../src/TimestampOrder.ts');
 	setTime('a', 1000);
