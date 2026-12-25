@@ -1,3 +1,9 @@
+## [1.0.11](https://github.com/MeydanOzeri/ExplorerSorter/compare/v1.0.10...v1.0.11) (2026-12-25)
+
+### Bug Fixes
+
+* keep edited files visible to Git and incremental builds ([#46](https://github.com/MeydanOzeri/ExplorerSorter/issues/46)) ([fe9da0c](https://github.com/MeydanOzeri/ExplorerSorter/commit/fe9da0c9f0c3c1860e7fbe1ec84ee1d3dfa8367d))
+
 ## [1.0.10](https://github.com/MeydanOzeri/ExplorerSorter/compare/v1.0.9...v1.0.10) (2026-12-20)
 
 ### Bug Fixes
