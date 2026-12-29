@@ -1,3 +1,9 @@
+## [1.0.12](https://github.com/MeydanOzeri/ExplorerSorter/compare/v1.0.11...v1.0.12) (2026-12-29)
+
+### Bug Fixes
+
+* preserve the active VS Code view while sorting files ([#48](https://github.com/MeydanOzeri/ExplorerSorter/issues/48)) ([e15c659](https://github.com/MeydanOzeri/ExplorerSorter/commit/e15c6598aba6feb5502b63a75b19dd59a317a0cc))
+
 ## [1.0.11](https://github.com/MeydanOzeri/ExplorerSorter/compare/v1.0.10...v1.0.11) (2026-12-25)
 
 ### Bug Fixes
