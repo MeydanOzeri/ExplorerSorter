@@ -167,7 +167,7 @@ describe('extension', () => {
 		workspaceSorterSpies.isSelfTriggeredMtimeChange.mockReset();
 		workspaceSorterSpies.isSelfTriggeredMtimeChange.mockReturnValue(false);
 	});
-	it('GivenDevelopment_Whenactivate_ThenSortsAllWorkspacesAndShowsOutput', async () => {
+	it('GivenDevelopment_WhenActivate_ThenSortsAllWorkspacesWithoutShowingOutput', async () => {
 		// Arrange
 		vi.spyOn(Date, 'now').mockReturnValueOnce(100).mockReturnValueOnce(105).mockReturnValueOnce(200).mockReturnValueOnce(208);
 		const context = createContext(vscodeMock.ExtensionMode.Development);
@@ -192,9 +192,9 @@ describe('extension', () => {
 		expect(outputSpies.appendLine).toHaveBeenCalledWith('Sorting workspace repo-b on path: C:/repo-b');
 		expect(outputSpies.appendLine).toHaveBeenCalledWith('Workspace repo-a is sorted after 5ms.');
 		expect(outputSpies.appendLine).toHaveBeenCalledWith('Workspace repo-b is sorted after 8ms.');
-		expect(outputSpies.show).toHaveBeenCalledOnce();
+		expect(outputSpies.show).not.toHaveBeenCalled();
 	});
-	it('GivenCreateAndDelete_Whenactivate_ThenRestoresImmediatelyAndDelaysOnlySorting', async () => {
+	it('GivenCreateAndDelete_WhenActivate_ThenRestoresImmediatelyAndDelaysOnlySorting', async () => {
 		// Arrange
 		let resolveSort: ((value: undefined) => void) | undefined;
 		const { activate } = await import('../src/extension.ts');
@@ -226,7 +226,7 @@ describe('extension', () => {
 		expect(workspaceSorterSpies.enforcePreviousOrderOnMtimeChange).toHaveBeenCalledTimes(2);
 		expect(workspaceSorterSpies.sort).toHaveBeenCalledTimes(4);
 	});
-	it('GivenRapidChanges_Whenactivate_ThenRestoresEveryPathBeforeOneFollowUpSort', async () => {
+	it('GivenRapidChanges_WhenActivate_ThenRestoresEveryPathBeforeOneFollowUpSort', async () => {
 		// Arrange
 		let resolveSort: ((value: undefined) => void) | undefined;
 		const { activate } = await import('../src/extension.ts');
@@ -255,7 +255,7 @@ describe('extension', () => {
 		expect(workspaceSorterSpies.enforcePreviousOrderOnMtimeChange).toHaveBeenCalledTimes(3);
 		expect(workspaceSorterSpies.sort).toHaveBeenCalledTimes(4);
 	});
-	it('GivenConfigurationChange_Whenactivate_ThenQueuesOnlyASort', async () => {
+	it('GivenConfigurationChange_WhenActivate_ThenQueuesOnlyASort', async () => {
 		// Arrange
 		let resolveSort: ((value: undefined) => void) | undefined;
 		const { activate } = await import('../src/extension.ts');
@@ -286,7 +286,7 @@ describe('extension', () => {
 		expect(affectsConfiguration).toHaveBeenCalledWith('explorerSorter.extraIgnoredDirectories', workspaceState.workspaceFolders?.[1]);
 		expect(workspaceSorterSpies.sort).toHaveBeenCalledTimes(4);
 	});
-	it('GivenExcludedAndSelfTriggeredPaths_Whenactivate_ThenIgnoresEventsWithCurrentSettings', async () => {
+	it('GivenExcludedAndSelfTriggeredPaths_WhenActivate_ThenIgnoresEventsWithCurrentSettings', async () => {
 		// Arrange
 		workspaceState.ignoredDirectories = ['bin'];
 		workspaceSorterSpies.isSelfTriggeredMtimeChange.mockImplementation((uri: TestUri) => uri.fsPath.endsWith('self.ts'));
@@ -316,7 +316,7 @@ describe('extension', () => {
 			defaultValue: []
 		});
 	});
-	it('GivenOutsidePaths_Whenactivate_ThenRejectsEventsBeforeReadingSettings', async () => {
+	it('GivenOutsidePaths_WhenActivate_ThenRejectsEventsBeforeReadingSettings', async () => {
 		// Arrange
 		const { activate } = await import('../src/extension.ts');
 		await activate(createContext(vscodeMock.ExtensionMode.Production));
@@ -333,7 +333,7 @@ describe('extension', () => {
 		expect(workspaceSorterSpies.enforcePreviousOrderOnMtimeChange).not.toHaveBeenCalled();
 		expect(workspaceSorterSpies.sort).toHaveBeenCalledTimes(2);
 	});
-	it('GivenRootAndNestedEvents_Whenactivate_ThenReadsEachIgnoreSettingOncePerNestedEvent', async () => {
+	it('GivenRootAndNestedEvents_WhenActivate_ThenReadsEachIgnoreSettingOncePerNestedEvent', async () => {
 		// Arrange
 		const { activate } = await import('../src/extension.ts');
 		await activate(createContext(vscodeMock.ExtensionMode.Production));
@@ -352,7 +352,7 @@ describe('extension', () => {
 			expect.objectContaining({ fsPath: 'C:/repo-a/src/nested/file.ts' })
 		);
 	});
-	it('GivenDefaultSettings_Whenactivate_ThenProcessesUnlistedPaths', async () => {
+	it('GivenDefaultSettings_WhenActivate_ThenProcessesUnlistedPaths', async () => {
 		// Arrange
 		const { activate } = await import('../src/extension.ts');
 		await activate(createContext(vscodeMock.ExtensionMode.Production));
@@ -368,7 +368,7 @@ describe('extension', () => {
 		);
 		expect(workspaceSorterSpies.sort).toHaveBeenCalledTimes(3);
 	});
-	it('GivenNoFolders_Whenactivate_ThenSkipsStartupSortAndHidesOutput', async () => {
+	it('GivenNoFolders_WhenActivate_ThenSkipsStartupSortAndHidesOutput', async () => {
 		// Arrange
 		workspaceState.workspaceFolders = undefined;
 		const { activate } = await import('../src/extension.ts');
@@ -382,7 +382,7 @@ describe('extension', () => {
 		expect(outputSpies.appendLine).toHaveBeenCalledTimes(1);
 		expect(outputSpies.show).not.toHaveBeenCalled();
 	});
-	it('GivenRemovedFolders_Whenactivate_ThenIgnoresConfigurationChanges', async () => {
+	it('GivenRemovedFolders_WhenActivate_ThenIgnoresConfigurationChanges', async () => {
 		// Arrange
 		const { activate } = await import('../src/extension.ts');
 		await activate(createContext(vscodeMock.ExtensionMode.Production));
@@ -394,7 +394,7 @@ describe('extension', () => {
 		// Assert
 		expect(workspaceSorterSpies.sort).toHaveBeenCalledTimes(2);
 	});
-	it('GivenFailedRestore_Whenactivate_ThenReportsErrorAndStillSorts', async () => {
+	it('GivenFailedRestore_WhenActivate_ThenReportsErrorAndStillSorts', async () => {
 		// Arrange
 		const { activate } = await import('../src/extension.ts');
 		await activate(createContext(vscodeMock.ExtensionMode.Production));
@@ -409,7 +409,7 @@ describe('extension', () => {
 		expect(outputSpies.appendLine).toHaveBeenCalledWith('Watcher failed for C:/repo-a/file.ts: Access denied');
 		expect(workspaceSorterSpies.sort).toHaveBeenCalledTimes(3);
 	});
-	it('GivenStringFailure_Whenactivate_ThenLogsTheMessage', async () => {
+	it('GivenStringFailure_WhenActivate_ThenLogsTheMessage', async () => {
 		// Arrange
 		workspaceSorterSpies.sort.mockRejectedValueOnce('boom');
 		const { activate } = await import('../src/extension.ts');
@@ -420,7 +420,7 @@ describe('extension', () => {
 		// Assert
 		expect(outputSpies.appendLine).toHaveBeenCalledWith('sortWorkspace failed: boom');
 	});
-	it('GivenQueuedSort_Whenactivate_ThenDisposalCancelsOnlyTheFollowUpSort', async () => {
+	it('GivenQueuedSort_WhenActivate_ThenDisposalCancelsOnlyTheFollowUpSort', async () => {
 		// Arrange
 		let resolveSort: ((value: undefined) => void) | undefined;
 		workspaceSorterSpies.sort.mockRejectedValueOnce(new Error('boom'));

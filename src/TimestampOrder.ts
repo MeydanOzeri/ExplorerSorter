@@ -20,7 +20,6 @@ export default class TimestampOrder {
 	>();
 
 	#isPending = true;
-	#hasWrites = false;
 	#step = 1;
 	#paths: string[];
 
@@ -47,12 +46,6 @@ export default class TimestampOrder {
 		}
 	};
 
-	#consumeWrites = () => {
-		const changed = this.#hasWrites;
-		this.#hasWrites = false;
-		return changed;
-	};
-
 	#isLinked = (entry: Stats) => entry.isSymbolicLink() || (entry.nlink > 1 && entry.isFile());
 
 	#read = (path: string) => {
@@ -69,7 +62,6 @@ export default class TimestampOrder {
 	#write = (path: string, entry: Stats, target: number) => {
 		try {
 			utimesSync(path, entry.atime, new Date(target));
-			this.#hasWrites = true;
 			return this.#read(path);
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
@@ -150,11 +142,10 @@ export default class TimestampOrder {
 	/**
 	 * Reconcile a new ordering, allowing the wall clock to catch up on large or coarse groups.
 	 * @param paths Absolute paths in the desired Explorer order.
-	 * @returns Whether this group wrote timestamps since the last completed sort.
 	 */
 	apply = async (paths = this.#paths) => {
 		if (!this.#isPending && paths.length === this.#paths.length && paths.every((path, index) => path === this.#paths[index] && TimestampOrder.#cache.has(path))) {
-			return this.#consumeWrites();
+			return;
 		}
 
 		const retained = new Set(paths);
@@ -174,7 +165,6 @@ export default class TimestampOrder {
 		}
 
 		this.#isPending = false;
-		return this.#consumeWrites();
 	};
 
 	/**
