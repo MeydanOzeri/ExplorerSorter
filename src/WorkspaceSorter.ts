@@ -1,7 +1,7 @@
 import type { OrderRule } from './types/OrderRule.ts';
 
 import { minimatch } from 'minimatch';
-import { commands, FileType, type WorkspaceFolder, Uri, workspace } from 'vscode';
+import { FileType, type WorkspaceFolder, Uri, workspace } from 'vscode';
 import OrderRulesParser from './OrderRulesParser.ts';
 import TimestampOrder from './TimestampOrder.ts';
 import { getIgnoredDirectories, getWorkspaceSegments } from './workspacePaths.ts';
@@ -101,13 +101,12 @@ class WorkspaceSorter {
 
 	#sortDirectory = async (currentDirectory: Uri, directoryEntries: { directories: string[]; files: string[] }, orderRules: OrderRule[]) => {
 		const orderedDirectories = this.#getOrderedEntries(currentDirectory, directoryEntries.directories, orderRules);
-		const foldersChanged = await this.#applyOrderRules('directories', currentDirectory, orderedDirectories);
+		await this.#applyOrderRules('directories', currentDirectory, orderedDirectories);
 		const orderedFiles = this.#getOrderedEntries(currentDirectory, directoryEntries.files, orderRules);
 		await this.#applyOrderRules('files', currentDirectory, orderedFiles);
-		return foldersChanged;
 	};
 
-	#sortTree = async (currentDirectory: Uri, parentOrderRules: OrderRule[]): Promise<boolean> => {
+	#sortTree = async (currentDirectory: Uri, parentOrderRules: OrderRule[]): Promise<void> => {
 		const { directories, files } = await this.#getDirectoryEntries(currentDirectory).catch((error) => {
 			WorkspaceSorter.#ignoreMissingEntry(error);
 			return { directories: [], files: [] };
@@ -116,26 +115,18 @@ class WorkspaceSorter {
 			WorkspaceSorter.#ignoreMissingEntry(error);
 			return parentOrderRules;
 		});
-		let foldersChanged = await this.#sortDirectory(currentDirectory, { directories, files }, orderRules);
+		await this.#sortDirectory(currentDirectory, { directories, files }, orderRules);
 
 		for (const directoryEntry of directories.filter((directoryEntry) => !this.#ignoredDirectories.has(directoryEntry))) {
-			if (await this.#sortTree(Uri.joinPath(currentDirectory, directoryEntry), orderRules)) {
-				foldersChanged = true;
-			}
+			await this.#sortTree(Uri.joinPath(currentDirectory, directoryEntry), orderRules);
 		}
-
-		return foldersChanged;
 	};
 
 	/**
-	 * Order the workspace and refresh Explorer once if folder timestamps changed.
-	 * VS Code can miss folder-only timestamp events on Windows.
+	 * Apply workspace ordering without opening the Explorer or changing focus.
+	 * @returns A promise that resolves when the workspace traversal finishes.
 	 */
-	sort = async () => {
-		if (await this.#sortTree(this.#workspaceFolder.uri, [])) {
-			await commands.executeCommand('workbench.files.action.refreshFilesExplorer');
-		}
-	};
+	sort = () => this.#sortTree(this.#workspaceFolder.uri, []);
 
 	/**
 	 * Start a sort with the current workspace settings.

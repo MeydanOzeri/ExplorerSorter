@@ -276,7 +276,7 @@ it('GivenIdenticalSiblings_WhenSort_ThenCachesFilesAndFoldersSeparatelyPerParent
 	// Assert
 	expect(writes()).toEqual(['first', 'first/a', 'first/alpha.ts', 'second/a', 'second/alpha.ts']);
 	await sorter.sort();
-	expect(commands.executeCommand.mock.calls).toEqual([['workbench.files.action.refreshFilesExplorer']]);
+	expect(commands.executeCommand).not.toHaveBeenCalled();
 });
 
 it('GivenFileBecomesDirectory_WhenSort_ThenRetainsNewDirectoryCache', async () => {
@@ -358,7 +358,7 @@ it.each(['ENOENT', 'ENOTDIR', 'FileNotFound'])('GivenDeletedDirectory%s_WhenSort
 
 	// Assert
 	expect(getTimes('src/sub/widgets/Folder', 'src/sub/widgets/Alpha')).toEqual([1001, 1000]);
-	expect(commands.executeCommand.mock.calls).toEqual([['workbench.files.action.refreshFilesExplorer']]);
+	expect(commands.executeCommand).not.toHaveBeenCalled();
 	expect(fsSpies.lstatSync.mock.calls.map(([path]) => path).filter((path) => path.startsWith('C:/repo/gone/'))).toEqual([]);
 });
 

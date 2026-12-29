@@ -110,9 +110,9 @@ The sorter uses millisecond spacing and waits when the next timestamp would be m
 to settle. Symbolic links, files with multiple hard links, and entries already more than 128 ms
 ahead of the clock keep their timestamps, so their positions can differ from `.order`.
 
-Windows can miss folder-only timestamp changes in the Explorer. When a sort updates folder
-timestamps, ExplorerSorter runs VS Code's **Refresh Explorer** command once. This can reveal
-the Explorer sidebar if it was hidden.
+ExplorerSorter sorts in the background without opening the Explorer or changing focus.
+On Windows, VS Code can miss changes to folder timestamps. If folders still appear in the
+old order, use **Refresh Explorer** to see the updated order.
 
 ## How Ordering Works
 

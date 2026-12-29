@@ -1,6 +1,6 @@
 import type { SortState } from './types/SortState.ts';
 
-import { type ExtensionContext, type WorkspaceFolder, Uri, type OutputChannel, workspace, window, Disposable, ExtensionMode, RelativePattern } from 'vscode';
+import { type ExtensionContext, type WorkspaceFolder, Uri, type OutputChannel, workspace, window, Disposable, RelativePattern } from 'vscode';
 import WorkspaceSorter from './WorkspaceSorter.ts';
 import { getIgnoredDirectories, getWorkspaceSegments } from './workspacePaths.ts';
 
@@ -18,7 +18,7 @@ const getWatchedPath = (folder: WorkspaceFolder, uri: Uri) => {
 	return segments.some((segment) => ignored.has(segment)) ? undefined : Uri.joinPath(folder.uri, ...segments);
 };
 
-const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const getErrorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 const sortWorkspace = async (outputChannel: OutputChannel, workspaceFolder: WorkspaceFolder) => {
 	try {
@@ -29,7 +29,7 @@ const sortWorkspace = async (outputChannel: OutputChannel, workspaceFolder: Work
 		const endTime = Date.now();
 		outputChannel.appendLine(`Workspace ${workspaceFolder.name} is sorted after ${endTime - startTime}ms.`);
 	} catch (error) {
-		outputChannel.appendLine(`sortWorkspace failed: ${errorMessage(error)}`);
+		outputChannel.appendLine(`sortWorkspace failed: ${getErrorMessage(error)}`);
 	}
 };
 
@@ -76,7 +76,7 @@ const handleChange = (state: SortState, folder: WorkspaceFolder, uri: Uri) => {
 
 		WorkspaceSorter.enforcePreviousOrderOnMtimeChange(folder, changedPath);
 	} catch (error) {
-		state.output.appendLine(`Watcher failed for ${changedPath.fsPath}: ${errorMessage(error)}`);
+		state.output.appendLine(`Watcher failed for ${changedPath.fsPath}: ${getErrorMessage(error)}`);
 	}
 
 	void triggerWorkspaceSort(state, folder);
@@ -97,11 +97,6 @@ const watchWorkspace = (state: SortState, folder: WorkspaceFolder) => {
 const activate = async (context: ExtensionContext) => {
 	const outputChannel = window.createOutputChannel('ExplorerSorter');
 	const state: SortState = { running: new Set(), queued: new Set(), output: outputChannel };
-
-	if (context.extensionMode === ExtensionMode.Development) {
-		outputChannel.show();
-	}
-
 	outputChannel.appendLine('Extension "ExplorerSorter" is now active!');
 	const folders = workspace.workspaceFolders ?? [];
 	context.subscriptions.push(outputChannel, watchConfiguration(state), ...folders.map((folder) => watchWorkspace(state, folder)), new Disposable(() => state.queued.clear()));
@@ -112,8 +107,6 @@ const activate = async (context: ExtensionContext) => {
 };
 
 /** VS Code disposes all subscriptions registered during activation. */
-const deactivate = () => {
-	// Nothing to deactivate
-};
+const deactivate = () => {};
 
 export { activate, deactivate };
